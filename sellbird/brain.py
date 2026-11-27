@@ -10,6 +10,7 @@ other one.
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ _NON_RETRYABLE_PATTERNS = (
 )
 
 
-PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex"}
+PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
 
 # Settings key holding the brain's last health transition, for `sellbird
 # status` and the dashboard: {"provider", "status": "ok"|"paused", "reason",
@@ -130,6 +131,13 @@ class Brain:
                 model=self.model, reasoning_effort=self.config.reasoning_effort
             )
             self.quota = CodexQuotaClient(self.codex)
+        elif self.provider == "gemini":
+            from sellbird.config import load_env
+            self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip() or load_env().gemini_api_key
+            if not self.model:
+                self.model = "gemini-3.5-flash"
+            from sellbird.integrations.quota import QuotaClient
+            self.quota = QuotaClient()
         else:
             # Lazy import avoids a cycle (quota -> usage -> state).
             from sellbird.integrations.quota import QuotaClient
@@ -166,6 +174,8 @@ class Brain:
         PROVIDER_RECHECK_SECONDS, so a persistent problem doesn't start
         runtimes every heartbeat.
         """
+        if self.provider == "gemini":
+            return await self._gemini_preflight()
         if self.provider != "codex":
             return await self._claude_preflight()
         from sellbird.codex import CodexError
@@ -222,9 +232,24 @@ class Brain:
             await self._mark_available()
         return ""
 
+    async def _gemini_preflight(self) -> str:
+        """Gemini preflight: verifies GEMINI_API_KEY is configured."""
+        if not getattr(self, "gemini_api_key", ""):
+            from sellbird.config import load_env
+            self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip() or load_env().gemini_api_key
+        if not self.gemini_api_key:
+            err = "GEMINI_API_KEY is not set in .env"
+            await self._mark_unavailable(err)
+            return err
+        if self.unavailable:
+            await self._mark_available()
+        return ""
+
     def _fingerprint(self):
         if self.provider == "codex":
             return self.codex.fingerprint()
+        if self.provider == "gemini":
+            return (self.gemini_api_key[:8] + (self.model or "")) if getattr(self, "gemini_api_key", "") else ""
         from sellbird.claude_runtime import fingerprint
         return fingerprint()
 
@@ -297,6 +322,11 @@ class Brain:
         if self.provider == "codex":
             return await self._think_codex(
                 prompt, session_id=session_id, timeout=timeout,
+                max_retries=max_retries, agent=agent, task=task,
+            )
+        if self.provider == "gemini":
+            return await self._think_gemini(
+                prompt, session_id=session_id, expect_json=expect_json, timeout=timeout,
                 max_retries=max_retries, agent=agent, task=task,
             )
 
@@ -512,6 +542,111 @@ class Brain:
             f"Codex call failed after {max_retries + 1} attempts. "
             f"Last error: {last_error[:200]}"
         )
+        return ""
+
+    async def _think_gemini(
+        self,
+        prompt: str,
+        session_id: str | None,
+        expect_json: bool,
+        timeout: float,
+        max_retries: int,
+        agent: str,
+        task: str,
+    ) -> str:
+        """Call Google Gemini API."""
+        import httpx
+        if self.paused_reason:
+            logger.debug(f"Gemini call skipped: {self.paused_reason}")
+            return ""
+
+        model = self.model or "gemini-3.5-flash"
+        if not getattr(self, "gemini_api_key", ""):
+            from sellbird.config import load_env
+            self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip() or load_env().gemini_api_key
+
+        if not self.gemini_api_key:
+            logger.error("GEMINI_API_KEY is missing. Set it in .env")
+            await self._mark_unavailable("GEMINI_API_KEY is missing in .env")
+            return ""
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_api_key}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+        }
+        if expect_json:
+            payload["generationConfig"] = {"response_mime_type": "application/json"}
+
+        logger.debug(f"Brain call via Gemini ({model}): {prompt[:100]}...")
+
+        last_error = ""
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                logger.info(f"Retrying Gemini call in {delay:.0f}s (attempt {attempt + 1}/{max_retries + 1})...")
+                await asyncio.sleep(delay)
+
+            start_t = time.monotonic()
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(url, json=payload)
+
+                duration_ms = int((time.monotonic() - start_t) * 1000)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates", [])
+                    if not candidates:
+                        logger.error(f"Gemini returned no candidates: {data}")
+                        last_error = "no candidates"
+                        continue
+
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(p.get("text", "") for p in parts).strip()
+
+                    usage_metadata = data.get("usageMetadata", {})
+                    input_tokens = int(usage_metadata.get("promptTokenCount", 0))
+                    output_tokens = int(usage_metadata.get("candidatesTokenCount", 0))
+
+                    if self.state:
+                        try:
+                            await self.state.increment_usage(provider="gemini")
+                        except Exception as e:
+                            logger.warning(f"Failed to record usage counter: {e}")
+
+                        try:
+                            await self.state.record_usage_event(
+                                agent=agent or "brain",
+                                task=task or session_id or "",
+                                session_id=session_id or "",
+                                model=model,
+                                duration_ms=duration_ms,
+                                num_turns=1,
+                                source="gemini_api",
+                                provider="gemini",
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                cost_usd=0.0,
+                            )
+                        except Exception as e:
+                            logger.warning(f"Failed to record usage event: {e}")
+
+                    return text
+
+                elif resp.status_code in (429, 503):
+                    last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                    logger.warning(f"Gemini rate limit or unavailable ({resp.status_code}), retrying: {last_error}")
+                    continue
+                else:
+                    last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    logger.error(f"Gemini API error: {last_error}")
+                    return ""
+
+            except Exception as e:
+                last_error = str(e)
+                logger.warning(f"Gemini request exception: {e}")
+                continue
+
+        logger.error(f"Gemini call failed after {max_retries + 1} attempts. Last error: {last_error}")
         return ""
 
     async def _record_codex_usage(self, result, agent: str, task: str, label: str):

@@ -188,8 +188,9 @@ def _ask_brain_config() -> BrainConfig:
     _print_sellbird("I think with an AI subscription you already pay for:")
     print("    claude — your Claude plan, via Claude Code (default)")
     print("    codex  — your ChatGPT plan, via the Codex CLI")
+    print("    gemini — Google Gemini (zero-cost free tier via Google AI Studio API key)")
     while True:
-        provider = _ask("Which one? (claude/codex)", default="claude").lower()
+        provider = _ask("Which one? (claude/codex/gemini)", default="gemini").lower()
         if provider == "codex":
             from sellbird.codex import CodexError, require_supported_platform
             try:
@@ -197,16 +198,20 @@ def _ask_brain_config() -> BrainConfig:
             except CodexError as e:
                 print(f"    ({e})")
                 continue
-        if provider in ("claude", "codex"):
+        if provider in ("claude", "codex", "gemini"):
             break
-        print("    (type claude or codex)")
+        print("    (type claude, codex, or gemini)")
     if provider == "codex":
         from sellbird.codex import SUGGESTED_MODEL
         print(f"    {SUGGESTED_MODEL} is the Codex model Sellbird has verified as text-only")
         print("    (no code-execution tools). Press Enter to use it, or type another.")
+    elif provider == "gemini":
+        print("    gemini-3.5-flash is the recommended zero-cost model on Google AI Studio.")
     while True:
         if provider == "codex":
             model = _ask("Model", default=SUGGESTED_MODEL, required=False)
+        elif provider == "gemini":
+            model = _ask("Model", default="gemini-3.5-flash", required=False)
         else:
             model = _ask("Model (leave blank for the default)", required=False)
         try:
@@ -298,8 +303,21 @@ class SetupWizard:
         self.brain_config = _ask_brain_config()
         if self.brain_config.provider == "codex":
             await self._check_codex()
+        elif self.brain_config.provider == "gemini":
+            await self._check_gemini()
         else:
             await self._check_claude()
+
+    async def _check_gemini(self):
+        print("\n  Checking Gemini API Key...", end=" ")
+        key = os.getenv("GEMINI_API_KEY", "").strip()
+        if key:
+            print("✓ Found in .env")
+        else:
+            print("✗ Not found")
+            _print_sellbird("GEMINI_API_KEY is not set in .env.")
+            print("         Get your free API key at: https://aistudio.google.com")
+            print("         and add it to your .env file as GEMINI_API_KEY=...")
 
     async def _check_claude(self):
         # Check Claude CLI

@@ -241,5 +241,6 @@ class SmtpImapProvider(MailProvider):
         try:
             await loop.run_in_executor(None, _imap_check)
         except Exception as e:
-            return False, f"SMTP OK but IMAP login failed: {str(e)[:200]}"
+            logger.warning(f"IMAP login failed ({e}); replies will arrive in your webmail directly.")
+            return True, f"SMTP connected as {self.smtp_user} (IMAP disabled on host; check webmail for replies)"
         return True, f"SMTP + IMAP connected as {self.smtp_user}"

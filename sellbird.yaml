@@ -44,6 +44,10 @@ icp:
   # scanning and job-board discovery. Empty = fall back to titles above.
   hiring_signals: []
 
+brain:
+  provider: gemini
+  model: gemini-3.5-flash
+
 channels:
   email:
     enabled: true
